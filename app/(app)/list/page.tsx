@@ -1,9 +1,9 @@
-import Link from "next/link";
 import { redirect } from "next/navigation";
-import { Plus, Sparkles } from "lucide-react";
 import { createClient } from "@/lib/supabase/server";
 import Header from "@/components/layout/Header";
-import type { Category, Profile } from "@/types/database";
+import WishListClient from "@/components/wishes/WishListClient";
+import type { WishWithCategory } from "@/lib/wishes";
+import type { Category, Profile, Wish } from "@/types/database";
 
 export default async function MyListPage() {
   const supabase = createClient();
@@ -16,8 +16,8 @@ export default async function MyListPage() {
     redirect("/login");
   }
 
-  // Load the user's profile and categories in parallel
-  const [profileResult, categoriesResult] = await Promise.all([
+  // Fetch profile, categories, and wishes in parallel on the server
+  const [profileResult, categoriesResult, wishesResult] = await Promise.all([
     supabase
       .from("profiles")
       .select("id, name, avatar_url, currency, created_at")
@@ -29,11 +29,36 @@ export default async function MyListPage() {
       .eq("user_id", user.id)
       .order("created_at", { ascending: true })
       .returns<Category[]>(),
+    supabase
+      .from("wishes")
+      .select(
+        "id, user_id, name, description, link, price, currency, image_url, category_id, priority, status, created_at"
+      )
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: false })
+      .returns<Wish[]>(),
   ]);
 
   const profile = profileResult.data;
   const categories = categoriesResult.data ?? [];
-  const loadError = profileResult.error || categoriesResult.error;
+  const rawWishes = wishesResult.data ?? [];
+
+  const loadError =
+    profileResult.error || categoriesResult.error || wishesResult.error
+      ? "We couldn't load your wishlist right now. Please refresh or check that supabase/schema.sql has been run."
+      : null;
+
+  // Map each wish to its full category object for easy rendering
+  const categoryMap = new Map<string, Category>(
+    categories.map((cat) => [cat.id, cat])
+  );
+
+  const wishes: WishWithCategory[] = rawWishes.map((wish) => ({
+    ...wish,
+    // Postgres numeric columns can arrive as strings; ensure price is a clean number or null
+    price: wish.price !== null ? Number(wish.price) : null,
+    category: wish.category_id ? categoryMap.get(wish.category_id) ?? null : null,
+  }));
 
   const displayName =
     profile?.name ||
@@ -48,6 +73,8 @@ export default async function MyListPage() {
     (user.user_metadata?.picture as string | undefined) ||
     null;
 
+  const currency = profile?.currency || "INR";
+
   return (
     <div className="space-y-6">
       {/* Orange-to-red gradient header with "My wishlist", greeting, and avatar */}
@@ -57,65 +84,13 @@ export default async function MyListPage() {
         avatarUrl={avatarUrl}
       />
 
-      {/* Page body */}
-      <div className="space-y-6 px-4 md:px-0">
-        {loadError && (
-          <div
-            role="alert"
-            className="rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200"
-          >
-            We couldn&apos;t load your wishlist data. Please refresh or check
-            that <code className="font-mono">supabase/schema.sql</code> has been
-            run.
-          </div>
-        )}
-
-        {/* Colored category pills */}
-        {categories.length > 0 && (
-          <section aria-label="Categories">
-            <div className="flex flex-wrap gap-2">
-              <span className="inline-flex items-center rounded-full bg-white px-3.5 py-1.5 text-xs font-semibold text-background">
-                All wishes
-              </span>
-              {categories.map((category) => (
-                <span
-                  key={category.id}
-                  style={{
-                    backgroundColor: `${category.color}22`,
-                    borderColor: `${category.color}55`,
-                    color: category.color,
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium"
-                >
-                  <span>{category.emoji}</span>
-                  <span>{category.name}</span>
-                </span>
-              ))}
-            </div>
-          </section>
-        )}
-
-        {/* Empty state card (wishes grid will be built in the next phase) */}
-        <section className="flex flex-col items-center justify-center rounded-2xl border border-border bg-card px-6 py-14 text-center">
-          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-accent/15 text-accent">
-            <Sparkles className="h-7 w-7" />
-          </div>
-          <h2 className="mt-4 font-display text-2xl tracking-wide text-white sm:text-3xl">
-            YOUR WISHLIST IS EMPTY
-          </h2>
-          <p className="mt-2 max-w-md text-sm text-zinc-400">
-            Save gift ideas, gadgets, books, or dream purchases with photos,
-            prices in ₹, and priority levels.
-          </p>
-          <Link
-            href="/add"
-            className="mt-6 inline-flex items-center gap-2 rounded-xl bg-accent px-5 py-3 text-sm font-semibold text-accent-foreground transition hover:bg-accent-hover"
-          >
-            <Plus className="h-4 w-4" strokeWidth={2.5} />
-            <span>Add your first wish</span>
-          </Link>
-        </section>
-      </div>
+      {/* Interactive wishlist with filters, search, sort, budget summary, and card grid */}
+      <WishListClient
+        initialWishes={wishes}
+        categories={categories}
+        currency={currency}
+        loadError={loadError}
+      />
     </div>
   );
 }

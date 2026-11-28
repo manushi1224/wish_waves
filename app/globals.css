@@ -17,3 +17,14 @@
     letter-spacing: 0.02em;
   }
 }
+
+@layer utilities {
+  /* Hide scrollbars on horizontal chip rows while keeping touch/wheel scroll */
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+}

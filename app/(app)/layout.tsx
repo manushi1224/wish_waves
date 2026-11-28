@@ -51,7 +51,7 @@ export default async function AppLayout({
 
       {/* Main content area: offset by sidebar on desktop, bottom padding for floating tab bar on mobile */}
       <div className="min-h-screen pb-28 md:pb-10 md:pl-64">
-        <div className="mx-auto w-full max-w-6xl md:px-6 md:pt-6">
+        <div className="mx-auto w-full max-w-7xl md:px-6 md:pt-6">
           {children}
         </div>
       </div>
