@@ -1,44 +1,46 @@
-import Link from "next/link";
-import { PlusCircle, ArrowLeft } from "lucide-react";
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import WishForm from "@/components/wishes/WishForm";
+import type { Category, Profile } from "@/types/database";
 
-export default function AddWishPage() {
+export default async function AddWishPage() {
+  const supabase = createClient();
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    redirect("/login");
+  }
+
+  // Load the user's preferred currency and categories in parallel
+  const [profileResult, categoriesResult] = await Promise.all([
+    supabase
+      .from("profiles")
+      .select("currency")
+      .eq("id", user.id)
+      .maybeSingle<Pick<Profile, "currency">>(),
+    supabase
+      .from("categories")
+      .select("id, user_id, name, emoji, color, created_at")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: true })
+      .returns<Category[]>(),
+  ]);
+
+  const categories = categoriesResult.data ?? [];
+  const defaultCurrency = profileResult.data?.currency || "INR";
+  const loadError = categoriesResult.error
+    ? "We couldn't load your categories, but you can still add a wish without one."
+    : null;
+
   return (
-    <div className="space-y-6 px-4 py-6 md:px-0 md:py-0">
-      <div className="flex items-center justify-between gap-4">
-        <div>
-          <h1 className="font-display text-3xl tracking-wide text-white sm:text-4xl">
-            ADD A WISH
-          </h1>
-          <p className="mt-1 text-sm text-zinc-400">
-            Save a new item with photo, price in ₹, category, and priority.
-          </p>
-        </div>
-        <Link
-          href="/list"
-          className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-card px-3.5 py-2 text-xs font-medium text-zinc-300 transition hover:bg-card-hover hover:text-white"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          <span>Back to list</span>
-        </Link>
-      </div>
-
-      <section className="rounded-2xl border border-border bg-card p-6 sm:p-8">
-        <div className="flex items-start gap-4">
-          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-accent/15 text-accent">
-            <PlusCircle className="h-6 w-6" />
-          </div>
-          <div>
-            <h2 className="font-display text-xl tracking-wide text-white">
-              COMING IN PHASE 4
-            </h2>
-            <p className="mt-1 text-sm text-zinc-400">
-              Here you&apos;ll be able to add a wish name, description, product
-              link, price (INR ₹), photo upload to Supabase Storage, category
-              pill, and priority level (🔥 Need it badly → 🌈 Dream big).
-            </p>
-          </div>
-        </div>
-      </section>
-    </div>
+    <WishForm
+      mode="create"
+      categories={categories}
+      defaultCurrency={defaultCurrency}
+      loadError={loadError}
+    />
   );
 }

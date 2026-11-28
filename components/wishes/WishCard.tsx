@@ -151,7 +151,7 @@ export default function WishCard({
                     className="absolute right-0 top-8 z-40 w-48 overflow-hidden rounded-xl border border-border bg-[#161619] p-1.5 shadow-2xl"
                   >
                     <Link
-                      href={`/add?edit=${wish.id}`}
+                      href={`/wish/${wish.id}/edit`}
                       role="menuitem"
                       onClick={() => setMenuOpen(false)}
                       className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-card-hover hover:text-white"

@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Anton, Inter } from "next/font/google";
+import { Toaster } from "sonner";
 import "./globals.css";
 
 // Display font for headings (Anton only has weight 400)
@@ -35,6 +36,19 @@ export default function RootLayout({
     <html lang="en" className={`${anton.variable} ${inter.variable} dark`}>
       <body className="min-h-screen bg-background font-sans text-white antialiased">
         {children}
+        <Toaster
+          theme="dark"
+          position="top-center"
+          richColors
+          toastOptions={{
+            style: {
+              background: "#1C1C1F",
+              border: "1px solid #2A2A30",
+              color: "#FFFFFF",
+              borderRadius: "1rem",
+            },
+          }}
+        />
       </body>
     </html>
   );
