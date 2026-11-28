@@ -61,7 +61,7 @@ export async function createWish(
 
 /**
  * Updates an existing wish belonging to the currently logged-in user.
- * Preserves existing fields like `status` and `image_url`.
+ * Preserves existing fields like `status`.
  */
 export async function updateWish(
   wishId: string,

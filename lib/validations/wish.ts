@@ -90,6 +90,26 @@ export const wishFormSchema = z.object({
     .trim()
     .length(3, "Please pick a valid currency."),
 
+  image_url: z
+    .string()
+    .trim()
+    .max(2048, "Image link is too long.")
+    .refine(
+      (value) => {
+        if (!value) return true;
+        if (!/^https?:\/\//i.test(value)) return false;
+        try {
+          const parsed = new URL(value);
+          return parsed.protocol === "http:" || parsed.protocol === "https:";
+        } catch {
+          return false;
+        }
+      },
+      {
+        message: "Please enter a valid image URL starting with http:// or https://",
+      }
+    ),
+
   category_id: z.string(),
 
   priority: z.enum(WISH_PRIORITIES, {
@@ -114,6 +134,7 @@ export function toWishDbPayload(values: WishFormValues) {
     link: values.link.trim() || null,
     price: numericPrice,
     currency: values.currency.trim().toUpperCase() || "INR",
+    image_url: values.image_url.trim() || null,
     category_id: values.category_id.trim() || null,
     priority: values.priority,
   };

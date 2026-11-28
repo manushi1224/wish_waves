@@ -1,0 +1,821 @@
+import dns from "node:dns/promises";
+import net from "node:net";
+
+/**
+ * Structured product metadata returned by /api/link-preview.
+ * Any field that could not be found is returned as null.
+ */
+export interface LinkPreviewData {
+  title: string | null;
+  description: string | null;
+  image: string | null;
+  price: number | null;
+  currency: string | null;
+}
+
+export interface LinkPreviewResult {
+  ok: boolean;
+  data?: LinkPreviewData;
+  error?: string;
+  /** HTTP status code suggestion for the API route */
+  status: number;
+}
+
+export const FRIENDLY_FETCH_ERROR =
+  "Couldn't read this link, please fill details manually.";
+
+// Safety limits
+const FETCH_TIMEOUT_MS = 5000; // 5-second total budget
+const MAX_RESPONSE_BYTES = 750 * 1024; // Read at most 750 KB of HTML
+const MAX_REDIRECTS = 3;
+const MAX_TITLE_LENGTH = 120;
+const MAX_DESCRIPTION_LENGTH = 500;
+const MAX_IMAGE_URL_LENGTH = 2048;
+
+// Hostnames that should never be fetched from the server
+const BLOCKED_HOSTNAMES = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "ip6-localhost",
+  "ip6-loopback",
+  "metadata",
+  "metadata.google.internal",
+  "metadata.goog",
+  "instance-data",
+]);
+
+// Titles commonly returned by anti-bot walls / captchas instead of real product pages
+const BOT_BLOCK_TITLE_PATTERNS = [
+  /^just a moment\.{0,3}$/i,
+  /^attention required/i,
+  /^access denied/i,
+  /^robot check/i,
+  /^are you a robot/i,
+  /^verify you are human/i,
+  /^security check/i,
+  /^captcha/i,
+  /^sorry!\s*something went wrong/i,
+  /^pardon our interruption/i,
+  /^403 forbidden/i,
+  /^503 service unavailable/i,
+  /^page not found/i,
+];
+
+/**
+ * Checks whether an IPv4 address belongs to a private, loopback, link-local,
+ * carrier-grade NAT, multicast, or otherwise reserved range.
+ */
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((part) => Number(part));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+
+  const [a, b, c] = parts;
+
+  if (a === 0) return true; // 0.0.0.0/8 ("this network")
+  if (a === 10) return true; // 10.0.0.0/8 (RFC 1918 private)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918 private)
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol)
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918 private)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3)
+  if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
+
+  return false;
+}
+
+/**
+ * Checks whether an IPv6 address is loopback, unspecified, link-local,
+ * unique-local (private), multicast, or maps to a private IPv4 address.
+ */
+function isPrivateIpv6(rawIp: string): boolean {
+  const ip = rawIp.toLowerCase().split("%")[0]; // Strip any zone index (e.g. %eth0)
+
+  if (ip === "::" || ip === "::1") return true;
+
+  // Handle IPv4-mapped IPv6 addresses in dotted form: ::ffff:127.0.0.1
+  const dottedMapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (dottedMapped) {
+    return isPrivateIpv4(dottedMapped[1]);
+  }
+
+  // Handle IPv4-mapped IPv6 addresses in hex form: ::ffff:7f00:1
+  const hexMapped = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hexMapped) {
+    const hi = parseInt(hexMapped[1], 16);
+    const lo = parseInt(hexMapped[2], 16);
+    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isPrivateIpv4(ipv4);
+  }
+
+  // Expand compressed IPv6 to inspect the leading 16-bit group safely
+  const firstGroupHex = ip.startsWith("::") ? "0" : ip.split(":")[0];
+  const firstGroup = parseInt(firstGroupHex || "0", 16);
+  if (Number.isNaN(firstGroup)) return true;
+
+  // ::/96 legacy IPv4-compatible, loopback, or unspecified
+  if (ip.startsWith("::") && !ip.startsWith("::ffff:")) return true;
+  // fc00::/7 — Unique Local Addresses (private IPv6)
+  if ((firstGroup & 0xfe00) === 0xfc00) return true;
+  // fe80::/10 — Link-local
+  if ((firstGroup & 0xffc0) === 0xfe80) return true;
+  // fec0::/10 — Deprecated site-local
+  if ((firstGroup & 0xffc0) === 0xfec0) return true;
+  // ff00::/8 — Multicast
+  if ((firstGroup & 0xff00) === 0xff00) return true;
+  // 100::/64 — Discard-Only
+  if (firstGroup === 0x0100) return true;
+  // 64:ff9b::/96 — NAT64 well-known prefix
+  if (ip.startsWith("64:ff9b:")) return true;
+
+  return false;
+}
+
+/**
+ * Returns true if the given IP (v4 or v6) must be blocked for SSRF safety.
+ */
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const version = net.isIP(ip);
+  if (version === 4) return isPrivateIpv4(ip);
+  if (version === 6) return isPrivateIpv6(ip);
+  return true; // Unknown format -> fail closed
+}
+
+/**
+ * Validates that a URL is safe to fetch from our server:
+ * 1. Only http:// and https:// schemes are allowed.
+ * 2. No embedded credentials (user:pass@host).
+ * 3. Blocks localhost, *.local, *.internal, and literal private IPs.
+ * 4. Resolves DNS and verifies EVERY resolved IP is public (stops DNS rebinding / nip.io tricks).
+ */
+async function validatePublicUrl(
+  rawUrl: string,
+  deadlineMs: number
+): Promise<URL | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+
+  // Only allow standard web protocols
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+
+  // Disallow embedded username/password in URLs
+  if (parsed.username || parsed.password) {
+    return null;
+  }
+
+  // Normalize hostname (strip brackets from IPv6 literals and trailing dots)
+  const hostname = parsed.hostname
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "")
+    .toLowerCase();
+
+  if (!hostname) return null;
+
+  // Block known local / internal hostnames
+  if (
+    BLOCKED_HOSTNAMES.has(hostname) ||
+    hostname.endsWith(".localhost") ||
+    hostname.endsWith(".local") ||
+    hostname.endsWith(".internal") ||
+    hostname.endsWith(".home.arpa")
+  ) {
+    return null;
+  }
+
+  // If the hostname is already an IP literal, validate it directly
+  if (net.isIP(hostname) !== 0) {
+    return isPrivateOrReservedIp(hostname) ? null : parsed;
+  }
+
+  // Require at least one dot for public internet hostnames (blocks bare intranet names like http://intranet)
+  if (!hostname.includes(".")) {
+    return null;
+  }
+
+  // Resolve DNS within our remaining timeout budget and reject if ANY IP is private
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) return null;
+
+  try {
+    const records = await Promise.race([
+      dns.lookup(hostname, { all: true, verbatim: true }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("DNS timeout")), remainingMs)
+      ),
+    ]);
+
+    if (!records || records.length === 0) {
+      return null;
+    }
+
+    for (const record of records) {
+      if (isPrivateOrReservedIp(record.address)) {
+        return null;
+      }
+    }
+
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads up to `maxBytes` from a Fetch response stream and decodes it as UTF-8 text.
+ * Stops early once the byte cap is reached so huge pages cannot exhaust memory.
+ */
+async function readResponseUpToLimit(
+  response: Response,
+  maxBytes: number
+): Promise<string> {
+  if (!response.body) {
+    return "";
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+
+      const remaining = maxBytes - totalBytes;
+      if (value.byteLength >= remaining) {
+        chunks.push(value.subarray(0, remaining));
+        totalBytes += remaining;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+
+      chunks.push(value);
+      totalBytes += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+}
+
+/**
+ * Decodes common HTML entities (named + decimal + hex) into plain text.
+ */
+function decodeHtmlEntities(input: string): string {
+  const namedEntities: Record<string, string> = {
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    nbsp: " ",
+    ndash: "-",
+    mdash: "—",
+    lsquo: "'",
+    rsquo: "'",
+    ldquo: '"',
+    rdquo: '"',
+    hellip: "...",
+    trade: "™",
+    reg: "®",
+    copy: "©",
+    bull: "•",
+    inr: "₹",
+  };
+
+  return input.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, (match, entity) => {
+    if (entity.startsWith("#x") || entity.startsWith("#X")) {
+      const code = parseInt(entity.slice(2), 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : match;
+    }
+    if (entity.startsWith("#")) {
+      const code = parseInt(entity.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : match;
+    }
+    return namedEntities[entity.toLowerCase()] ?? match;
+  });
+}
+
+/**
+ * Strips HTML tags, decodes entities, collapses whitespace, and trims to a max length.
+ */
+function cleanText(raw: unknown, maxLength: number): string | null {
+  if (typeof raw !== "string") return null;
+
+  const cleaned = decodeHtmlEntities(raw.replace(/<[^>]*>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleaned) return null;
+  if (cleaned.length <= maxLength) return cleaned;
+  return `${cleaned.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+/**
+ * Resolves a possibly relative or protocol-relative image URL against the page URL.
+ * Rejects non-http(s) URLs (like data: or javascript:).
+ */
+function resolveImageUrl(raw: unknown, baseUrl: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = decodeHtmlEntities(raw).trim();
+  if (!trimmed || trimmed.startsWith("data:")) return null;
+
+  try {
+    const resolved = new URL(trimmed, baseUrl);
+    if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+      return null;
+    }
+    const href = resolved.toString();
+    return href.length <= MAX_IMAGE_URL_LENGTH ? href : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts a positive numeric price from strings like "₹24,999.00", "1,29,990", "49.99", or numbers.
+ */
+function parsePriceValue(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < 0 || raw > 9999999999) return null;
+    return Math.round(raw * 100) / 100;
+  }
+
+  if (typeof raw !== "string") return null;
+
+  // Match the first numeric price-like sequence (supports commas and decimals)
+  const match = raw.replace(/\s+/g, "").match(/(\d[\d,.\s]*\d|\d+)/);
+  if (!match) return null;
+
+  let token = match[1];
+
+  // If the string uses European decimals like "1.299,50" (comma followed by 2 digits at end)
+  if (/^\d{1,3}(\.\d{3})+(,\d{1,2})$/.test(token)) {
+    token = token.replace(/\./g, "").replace(",", ".");
+  } else if (/^\d+,\d{2}$/.test(token)) {
+    // e.g. "49,99"
+    token = token.replace(",", ".");
+  } else {
+    // Standard INR / USD format: strip thousands commas (e.g. "1,29,999.00")
+    token = token.replace(/,/g, "");
+  }
+
+  const parsed = Number(token);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 9999999999) {
+    return null;
+  }
+
+  return Math.round(parsed * 100) / 100;
+}
+
+/**
+ * Normalizes a 3-letter ISO currency code (e.g. "inr" -> "INR").
+ */
+function parseCurrencyCode(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.trim().toUpperCase();
+  if (/^[A-Z]{3}$/.test(cleaned)) {
+    return cleaned;
+  }
+  return null;
+}
+
+/**
+ * Parses attributes from an HTML opening tag like `<meta property="og:title" content="Shoes" />`.
+ */
+function parseTagAttributes(tagHtml: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRegex =
+    /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+
+  let match: RegExpExecArray | null;
+  while ((match = attrRegex.exec(tagHtml)) !== null) {
+    const key = match[1].toLowerCase();
+    const value = match[2] ?? match[3] ?? match[4] ?? "";
+    attrs[key] = value;
+  }
+
+  return attrs;
+}
+
+/**
+ * Extracts key/value metadata from all `<meta ...>` tags and the `<title>` element.
+ */
+function extractMetaTags(html: string): {
+  meta: Map<string, string>;
+  pageTitle: string | null;
+} {
+  const meta = new Map<string, string>();
+  const metaTagRegex = /<meta\b[^>]*>/gi;
+
+  let match: RegExpExecArray | null;
+  while ((match = metaTagRegex.exec(html)) !== null) {
+    const attrs = parseTagAttributes(match[0]);
+    const content = attrs.content?.trim();
+    if (!content) continue;
+
+    // Support property="og:...", name="twitter:...", and itemprop="price"
+    const keys = [attrs.property, attrs.name, attrs.itemprop]
+      .filter((k): k is string => Boolean(k))
+      .map((k) => k.toLowerCase().trim());
+
+    for (const key of keys) {
+      if (!meta.has(key)) {
+        meta.set(key, content);
+      }
+    }
+  }
+
+  const titleMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  const pageTitle = titleMatch ? cleanText(titleMatch[1], MAX_TITLE_LENGTH) : null;
+
+  return { meta, pageTitle };
+}
+
+/**
+ * Helper to pull an image URL string out of the various shapes JSON-LD allows:
+ * string | string[] | { url: string } | { contentUrl: string } | Array<object>
+ */
+function extractJsonLdImage(imageField: unknown, baseUrl: string): string | null {
+  if (!imageField) return null;
+
+  if (typeof imageField === "string") {
+    return resolveImageUrl(imageField, baseUrl);
+  }
+
+  if (Array.isArray(imageField)) {
+    for (const entry of imageField) {
+      const found = extractJsonLdImage(entry, baseUrl);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  if (typeof imageField === "object") {
+    const record = imageField as Record<string, unknown>;
+    return (
+      resolveImageUrl(record.url, baseUrl) ??
+      resolveImageUrl(record.contentUrl, baseUrl)
+    );
+  }
+
+  return null;
+}
+
+/**
+ * Helper to extract price and currency from a JSON-LD Offer or AggregateOffer.
+ */
+function extractJsonLdOffer(offersField: unknown): {
+  price: number | null;
+  currency: string | null;
+} {
+  if (!offersField) return { price: null, currency: null };
+
+  const offerList = Array.isArray(offersField) ? offersField : [offersField];
+
+  for (const item of offerList) {
+    if (!item || typeof item !== "object") continue;
+    const offer = item as Record<string, unknown>;
+
+    const priceSpec =
+      offer.priceSpecification && typeof offer.priceSpecification === "object"
+        ? (offer.priceSpecification as Record<string, unknown>)
+        : null;
+
+    const price =
+      parsePriceValue(offer.price) ??
+      parsePriceValue(offer.lowPrice) ??
+      parsePriceValue(priceSpec?.price) ??
+      parsePriceValue(offer.highPrice);
+
+    const currency =
+      parseCurrencyCode(offer.priceCurrency) ??
+      parseCurrencyCode(priceSpec?.priceCurrency);
+
+    if (price !== null) {
+      return { price, currency };
+    }
+
+    // Some AggregateOffers nest individual offers inside `offers`
+    if (offer.offers) {
+      const nested = extractJsonLdOffer(offer.offers);
+      if (nested.price !== null) return nested;
+    }
+  }
+
+  return { price: null, currency: null };
+}
+
+/**
+ * Recursively searches parsed JSON-LD structures (including @graph arrays)
+ * for the first schema.org Product object.
+ */
+function findProductNode(node: unknown, depth = 0): Record<string, unknown> | null {
+  if (!node || typeof node !== "object" || depth > 6) return null;
+
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findProductNode(item, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  const record = node as Record<string, unknown>;
+  const rawType = record["@type"];
+  const types = Array.isArray(rawType) ? rawType : [rawType];
+
+  const isProduct = types.some(
+    (t) =>
+      typeof t === "string" &&
+      (t === "Product" ||
+        t.endsWith("/Product") ||
+        t === "ProductGroup" ||
+        t === "IndividualProduct")
+  );
+
+  if (isProduct) {
+    return record;
+  }
+
+  // Check common container keys like @graph, mainEntity, itemOffered
+  for (const key of ["@graph", "mainEntity", "itemOffered", "about"]) {
+    if (record[key]) {
+      const found = findProductNode(record[key], depth + 1);
+      if (found) return found;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Parses all `<script type="application/ld+json">` blocks looking for Product schema.
+ */
+function extractJsonLdProduct(html: string, baseUrl: string): LinkPreviewData {
+  const result: LinkPreviewData = {
+    title: null,
+    description: null,
+    image: null,
+    price: null,
+    currency: null,
+  };
+
+  const scriptRegex =
+    /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+
+  let match: RegExpExecArray | null;
+  while ((match = scriptRegex.exec(html)) !== null) {
+    const jsonText = match[1].trim();
+    if (!jsonText) continue;
+
+    try {
+      const parsed = JSON.parse(jsonText);
+      const product = findProductNode(parsed);
+      if (!product) continue;
+
+      if (!result.title) {
+        result.title = cleanText(product.name, MAX_TITLE_LENGTH);
+      }
+      if (!result.description) {
+        result.description = cleanText(product.description, MAX_DESCRIPTION_LENGTH);
+      }
+      if (!result.image) {
+        result.image = extractJsonLdImage(product.image, baseUrl);
+      }
+      if (result.price === null) {
+        const offer = extractJsonLdOffer(product.offers);
+        result.price = offer.price;
+        if (!result.currency && offer.currency) {
+          result.currency = offer.currency;
+        }
+      }
+    } catch {
+      // Ignore malformed JSON-LD blocks and keep checking the rest
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Combines JSON-LD Product schema, Open Graph tags, Twitter cards, and standard HTML meta tags.
+ */
+export function parseProductMetadata(
+  html: string,
+  pageUrl: string
+): LinkPreviewData {
+  const jsonLd = extractJsonLdProduct(html, pageUrl);
+  const { meta, pageTitle } = extractMetaTags(html);
+
+  // Title: prefer structured product name, then Open Graph, Twitter, and <title>
+  const title =
+    jsonLd.title ??
+    cleanText(meta.get("og:title"), MAX_TITLE_LENGTH) ??
+    cleanText(meta.get("twitter:title"), MAX_TITLE_LENGTH) ??
+    pageTitle;
+
+  // Description: prefer Open Graph / Twitter / meta description (usually cleaner), then JSON-LD
+  const description =
+    cleanText(meta.get("og:description"), MAX_DESCRIPTION_LENGTH) ??
+    cleanText(meta.get("twitter:description"), MAX_DESCRIPTION_LENGTH) ??
+    cleanText(meta.get("description"), MAX_DESCRIPTION_LENGTH) ??
+    jsonLd.description;
+
+  // Image: prefer JSON-LD product image, then Open Graph, then Twitter card
+  const image =
+    jsonLd.image ??
+    resolveImageUrl(meta.get("og:image:secure_url"), pageUrl) ??
+    resolveImageUrl(meta.get("og:image"), pageUrl) ??
+    resolveImageUrl(meta.get("og:image:url"), pageUrl) ??
+    resolveImageUrl(meta.get("twitter:image"), pageUrl) ??
+    resolveImageUrl(meta.get("twitter:image:src"), pageUrl);
+
+  // Twitter card sometimes stores price in twitter:label1="Price" / twitter:data1="₹999"
+  let twitterPrice: number | null = null;
+  const label1 = meta.get("twitter:label1")?.toLowerCase();
+  const label2 = meta.get("twitter:label2")?.toLowerCase();
+  if (label1?.includes("price")) {
+    twitterPrice = parsePriceValue(meta.get("twitter:data1"));
+  } else if (label2?.includes("price")) {
+    twitterPrice = parsePriceValue(meta.get("twitter:data2"));
+  }
+
+  // Price: prefer JSON-LD offer price, then Open Graph / product meta tags
+  const price =
+    jsonLd.price ??
+    parsePriceValue(meta.get("product:price:amount")) ??
+    parsePriceValue(meta.get("og:price:amount")) ??
+    parsePriceValue(meta.get("price")) ??
+    twitterPrice;
+
+  // Currency: prefer JSON-LD currency, then Open Graph / product meta tags
+  const currency =
+    jsonLd.currency ??
+    parseCurrencyCode(meta.get("product:price:currency")) ??
+    parseCurrencyCode(meta.get("og:price:currency")) ??
+    parseCurrencyCode(meta.get("pricecurrency"));
+
+  return {
+    title,
+    description,
+    image,
+    price,
+    currency,
+  };
+}
+
+/**
+ * Checks if the extracted metadata looks like an anti-bot or error page rather than a real product.
+ */
+function looksLikeBotWall(data: LinkPreviewData): boolean {
+  const hasRichProductData = Boolean(
+    data.image || data.price !== null || data.description
+  );
+  if (hasRichProductData) return false;
+  if (!data.title) return true;
+
+  return BOT_BLOCK_TITLE_PATTERNS.some((pattern) => pattern.test(data.title!));
+}
+
+/**
+ * Safely fetches a remote product page server-side and extracts its metadata.
+ * Enforces SSRF protection, manual redirect validation, a 5s timeout, and a byte limit.
+ */
+export async function fetchLinkPreview(
+  rawUrl: string
+): Promise<LinkPreviewResult> {
+  const deadlineMs = Date.now() + FETCH_TIMEOUT_MS;
+
+  let currentUrl = await validatePublicUrl(rawUrl, deadlineMs);
+  if (!currentUrl) {
+    return {
+      ok: false,
+      error: FRIENDLY_FETCH_ERROR,
+      status: 400,
+    };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(
+    () => controller.abort(),
+    Math.max(100, deadlineMs - Date.now())
+  );
+
+  try {
+    let response: Response | null = null;
+
+    // Follow up to MAX_REDIRECTS manually so every redirect target is SSRF-checked
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      response = await fetch(currentUrl.toString(), {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          Accept:
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-IN,en;q=0.9",
+          "Cache-Control": "no-cache",
+        },
+      });
+
+      // Check for 3xx redirects
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        // Discard body stream cleanly before following redirect
+        await response.body?.cancel().catch(() => {});
+
+        if (!location || hop === MAX_REDIRECTS) {
+          return { ok: false, error: FRIENDLY_FETCH_ERROR, status: 422 };
+        }
+
+        let nextRawUrl: string;
+        try {
+          nextRawUrl = new URL(location, currentUrl).toString();
+        } catch {
+          return { ok: false, error: FRIENDLY_FETCH_ERROR, status: 422 };
+        }
+
+        const validatedNext = await validatePublicUrl(nextRawUrl, deadlineMs);
+        if (!validatedNext) {
+          return { ok: false, error: FRIENDLY_FETCH_ERROR, status: 400 };
+        }
+
+        currentUrl = validatedNext;
+        continue;
+      }
+
+      break;
+    }
+
+    if (!response || !response.ok) {
+      await response?.body?.cancel().catch(() => {});
+      return { ok: false, error: FRIENDLY_FETCH_ERROR, status: 422 };
+    }
+
+    // Only parse HTML responses (ignore PDFs, images, ZIPs, JSON APIs, etc.)
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (
+      contentType &&
+      !contentType.includes("text/html") &&
+      !contentType.includes("application/xhtml+xml")
+    ) {
+      await response.body?.cancel().catch(() => {});
+      return { ok: false, error: FRIENDLY_FETCH_ERROR, status: 422 };
+    }
+
+    // Read only up to MAX_RESPONSE_BYTES of HTML
+    const html = await readResponseUpToLimit(response, MAX_RESPONSE_BYTES);
+    if (!html.trim()) {
+      return { ok: false, error: FRIENDLY_FETCH_ERROR, status: 422 };
+    }
+
+    const data = parseProductMetadata(html, currentUrl.toString());
+
+    // If the site served a captcha / bot-check page or nothing useful, fail gracefully
+    if (looksLikeBotWall(data)) {
+      return { ok: false, error: FRIENDLY_FETCH_ERROR, status: 422 };
+    }
+
+    return {
+      ok: true,
+      data,
+      status: 200,
+    };
+  } catch {
+    // Handles timeouts (AbortError), network failures, TLS errors, etc.
+    return {
+      ok: false,
+      error: FRIENDLY_FETCH_ERROR,
+      status: 422,
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}

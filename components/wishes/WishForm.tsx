@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Controller, useForm } from "react-hook-form";
@@ -9,12 +9,15 @@ import { toast } from "sonner";
 import {
   AlertCircle,
   ArrowLeft,
+  CheckCircle2,
   ChevronDown,
   ExternalLink,
   ImagePlus,
   Link2,
   Loader2,
   Sparkles,
+  Wand2,
+  X,
 } from "lucide-react";
 import { createWish, updateWish } from "@/app/(app)/wish/actions";
 import PriorityPicker from "@/components/wishes/PriorityPicker";
@@ -26,6 +29,7 @@ import {
   wishFormSchema,
   type WishFormValues,
 } from "@/lib/validations/wish";
+import type { LinkPreviewData } from "@/lib/link-preview";
 import type { Category, Wish } from "@/types/database";
 
 interface WishFormProps {
@@ -35,6 +39,11 @@ interface WishFormProps {
   initialWish?: Wish;
   loadError?: string | null;
 }
+
+type PreviewStatus = "idle" | "loading" | "success" | "error";
+
+const FRIENDLY_PREVIEW_ERROR =
+  "Couldn't read this link, please fill details manually.";
 
 export default function WishForm({
   mode,
@@ -46,6 +55,11 @@ export default function WishForm({
   const router = useRouter();
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [previewFailed, setPreviewFailed] = useState(false);
+  const [previewStatus, setPreviewStatus] = useState<PreviewStatus>("idle");
+  const [previewMessage, setPreviewMessage] = useState<string | null>(null);
+
+  // Track active link-preview fetch so newer pastes cancel older requests cleanly
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const isEdit = mode === "edit";
   const initialCurrency = (
@@ -60,20 +74,22 @@ export default function WishForm({
   )
     ? SUPPORTED_CURRENCIES
     : [
-        {
-          code: initialCurrency,
-          symbol: initialCurrency,
-          label: initialCurrency,
-        },
-        ...SUPPORTED_CURRENCIES,
-      ];
+      {
+        code: initialCurrency,
+        symbol: initialCurrency,
+        label: initialCurrency,
+      },
+      ...SUPPORTED_CURRENCIES,
+    ];
 
   const {
     register,
     control,
     handleSubmit,
     watch,
-    formState: { errors, isSubmitting },
+    getValues,
+    setValue,
+    formState: { errors, isSubmitting, dirtyFields },
   } = useForm<WishFormValues>({
     resolver: zodResolver(wishFormSchema),
     defaultValues: {
@@ -85,20 +101,160 @@ export default function WishForm({
           ? String(initialWish.price)
           : "",
       currency: initialCurrency,
+      image_url: initialWish?.image_url ?? "",
       category_id: initialWish?.category_id ?? "",
       priority: initialWish?.priority ?? DEFAULT_WISH_PRIORITY,
     },
   });
 
-  // Watch live field values for the "Open link" preview button and currency symbol
+  // Watch live field values for previews and helpers
   const linkValue = watch("link") ?? "";
   const currencyValue = watch("currency") || "INR";
   const descriptionValue = watch("description") ?? "";
+  const imageUrlValue = watch("image_url") ?? "";
+  const nameValue = watch("name") ?? "";
 
   const hasLinkText = linkValue.trim().length > 0;
   const safePreviewUrl = getSafeExternalUrl(linkValue);
+  const safeImagePreviewUrl = getSafeExternalUrl(imageUrlValue);
   const currencySymbol = getCurrencySymbol(currencyValue);
-  const showExistingPhoto = Boolean(initialWish?.image_url && !previewFailed);
+  const showPhotoPreview = Boolean(safeImagePreviewUrl && !previewFailed);
+
+  // Reset image error state whenever the image URL changes
+  useEffect(() => {
+    setPreviewFailed(false);
+  }, [imageUrlValue]);
+
+  // Cancel any in-flight link preview request if the user navigates away
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  /**
+   * Calls /api/link-preview and auto-fills name, description, image, and price
+   * ONLY for fields that are currently empty.
+   */
+  async function fetchLinkDetails(targetUrl: string) {
+    // Cancel any previous preview request
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setPreviewStatus("loading");
+    setPreviewMessage("Fetching details...");
+
+    try {
+      const response = await fetch("/api/link-preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: targetUrl }),
+        signal: controller.signal,
+      });
+
+      const payload = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        data?: LinkPreviewData;
+        error?: string;
+      } | null;
+
+      if (!response.ok || !payload?.ok || !payload.data) {
+        setPreviewStatus("error");
+        setPreviewMessage(payload?.error || FRIENDLY_PREVIEW_ERROR);
+        return;
+      }
+
+      const data = payload.data;
+      const filledFields: string[] = [];
+
+      // Only fill fields that are still empty so we never overwrite what the user typed
+      if (!getValues("name").trim() && data.title) {
+        setValue("name", data.title, {
+          shouldDirty: true,
+          shouldValidate: true,
+        });
+        filledFields.push("name");
+      }
+
+      if (!getValues("description").trim() && data.description) {
+        setValue("description", data.description, {
+          shouldDirty: true,
+          shouldValidate: true,
+        });
+        filledFields.push("description");
+      }
+
+      if (!getValues("image_url").trim() && data.image) {
+        setValue("image_url", data.image, {
+          shouldDirty: true,
+          shouldValidate: true,
+        });
+        setPreviewFailed(false);
+        filledFields.push("photo");
+      }
+
+      if (!getValues("price").trim() && data.price !== null) {
+        setValue("price", String(data.price), {
+          shouldDirty: true,
+          shouldValidate: true,
+        });
+        filledFields.push("price");
+
+        // Match detected currency if it's in our list and the user hasn't picked one yet
+        if (
+          data.currency &&
+          !dirtyFields.currency &&
+          currencyOptions.some((c) => c.code === data.currency)
+        ) {
+          setValue("currency", data.currency, { shouldDirty: true });
+        }
+      }
+
+      if (filledFields.length > 0) {
+        setPreviewStatus("success");
+        setPreviewMessage(
+          `Auto-filled ${filledFields.join(", ")} — feel free to edit anything.`
+        );
+      } else {
+        setPreviewStatus("success");
+        setPreviewMessage(
+          "Link read! Kept your existing details since those fields were already filled."
+        );
+      }
+    } catch (error) {
+      // Ignore intentional aborts when a newer paste cancels an older request
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
+      setPreviewStatus("error");
+      setPreviewMessage(FRIENDLY_PREVIEW_ERROR);
+    }
+  }
+
+  /**
+   * Automatically triggers link preview right after the user pastes a URL.
+   */
+  function handleLinkPaste(event: React.ClipboardEvent<HTMLInputElement>) {
+    const pastedText = event.clipboardData.getData("text").trim();
+    if (!pastedText) return;
+
+    const input = event.currentTarget;
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? input.value.length;
+    const nextValue = (
+      input.value.slice(0, start) +
+      pastedText +
+      input.value.slice(end)
+    ).trim();
+
+    const candidateUrl =
+      getSafeExternalUrl(nextValue) ?? getSafeExternalUrl(pastedText);
+
+    if (candidateUrl) {
+      void fetchLinkDetails(candidateUrl);
+    }
+  }
 
   async function onSubmit(values: WishFormValues) {
     setSubmitError(null);
@@ -145,7 +301,7 @@ export default function WishForm({
               <p className="mt-1 text-sm text-orange-100/85">
                 {isEdit
                   ? "Update the details, price, or priority of your wish."
-                  : "Save something you love with its price, link, and priority."}
+                  : "Paste a product link to auto-fill details, or enter them manually."}
               </p>
             </div>
 
@@ -172,7 +328,122 @@ export default function WishForm({
             </div>
           )}
 
-          {/* 1. Wish Name (required) */}
+          {/* 1. Product Link (optional URL — paste here to auto-fill empty fields) */}
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="wish-link"
+                className="block text-sm font-medium text-zinc-200"
+              >
+                Product link{" "}
+                <span className="font-normal text-zinc-500">
+                  (optional · paste to auto-fill)
+                </span>
+              </label>
+
+              <div className="flex items-center gap-2">
+                {safePreviewUrl && (
+                  <button
+                    type="button"
+                    disabled={isSubmitting || previewStatus === "loading"}
+                    onClick={() => void fetchLinkDetails(safePreviewUrl)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-border bg-background/80 px-2.5 py-1 text-xs font-medium text-zinc-200 transition hover:border-accent/50 hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Wand2 className="h-3 w-3" />
+                    <span>Auto-fill</span>
+                  </button>
+                )}
+
+                {hasLinkText &&
+                  (safePreviewUrl ? (
+                    <a
+                      href={safePreviewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-xs font-semibold text-accent transition hover:bg-accent/20"
+                    >
+                      <span>Open link</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  ) : (
+                    <span
+                      title="Start your link with http:// or https:// to preview"
+                      className="inline-flex cursor-not-allowed items-center gap-1 rounded-lg border border-border bg-background/60 px-2.5 py-1 text-xs font-medium text-zinc-500"
+                    >
+                      <span>Open link</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </span>
+                  ))}
+              </div>
+            </div>
+
+            <div className="relative">
+              <Link2 className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
+              <input
+                id="wish-link"
+                type="url"
+                inputMode="url"
+                disabled={isSubmitting}
+                placeholder="Paste a product link (https://...)"
+                aria-invalid={Boolean(errors.link)}
+                {...register("link", {
+                  onChange: () => {
+                    if (previewStatus === "error" || previewStatus === "success") {
+                      setPreviewStatus("idle");
+                      setPreviewMessage(null);
+                    }
+                  },
+                })}
+                onPaste={handleLinkPaste}
+                className={`w-full rounded-xl border bg-background/80 py-3 pl-10 pr-4 text-sm text-white placeholder:text-zinc-500 transition focus:outline-none focus:ring-1 disabled:cursor-not-allowed disabled:opacity-60 ${errors.link
+                    ? "border-red-500/70 focus:border-red-400 focus:ring-red-400"
+                    : "border-border focus:border-accent focus:ring-accent"
+                  }`}
+              />
+            </div>
+
+            {/* Live link auto-fill status feedback */}
+            {previewStatus === "loading" && (
+              <p
+                role="status"
+                aria-live="polite"
+                className="flex items-center gap-1.5 text-xs font-medium text-accent"
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>Fetching details...</span>
+              </p>
+            )}
+
+            {previewStatus === "success" && previewMessage && (
+              <p
+                role="status"
+                aria-live="polite"
+                className="flex items-center gap-1.5 text-xs font-medium text-emerald-400"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                <span>{previewMessage}</span>
+              </p>
+            )}
+
+            {previewStatus === "error" && previewMessage && (
+              <p
+                role="status"
+                aria-live="polite"
+                className="flex items-center gap-1.5 text-xs font-medium text-amber-300"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{previewMessage}</span>
+              </p>
+            )}
+
+            {errors.link && (
+              <p role="alert" className="text-xs font-medium text-red-400">
+                {errors.link.message}
+              </p>
+            )}
+          </div>
+
+          {/* 2. Wish Name (required) */}
           <div className="space-y-1.5">
             <label
               htmlFor="wish-name"
@@ -188,11 +459,10 @@ export default function WishForm({
               placeholder="e.g. Sony WH-1000XM5 Headphones"
               aria-invalid={Boolean(errors.name)}
               {...register("name")}
-              className={`w-full rounded-xl border bg-background/80 px-4 py-3 text-sm text-white placeholder:text-zinc-500 transition focus:outline-none focus:ring-1 disabled:cursor-not-allowed disabled:opacity-60 ${
-                errors.name
+              className={`w-full rounded-xl border bg-background/80 px-4 py-3 text-sm text-white placeholder:text-zinc-500 transition focus:outline-none focus:ring-1 disabled:cursor-not-allowed disabled:opacity-60 ${errors.name
                   ? "border-red-500/70 focus:border-red-400 focus:ring-red-400"
                   : "border-border focus:border-accent focus:ring-accent"
-              }`}
+                }`}
             />
             {errors.name && (
               <p role="alert" className="text-xs font-medium text-red-400">
@@ -201,7 +471,7 @@ export default function WishForm({
             )}
           </div>
 
-          {/* 2. Priority Picker (5 selectable cards/chips) */}
+          {/* 3. Priority Picker (5 selectable cards/chips) */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="block text-sm font-medium text-zinc-200">
@@ -223,7 +493,7 @@ export default function WishForm({
             />
           </div>
 
-          {/* 3. Description (optional) */}
+          {/* 4. Description (optional) */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <label
@@ -244,72 +514,14 @@ export default function WishForm({
               placeholder="Color, size, edition, or a note for friends..."
               aria-invalid={Boolean(errors.description)}
               {...register("description")}
-              className={`w-full resize-none rounded-xl border bg-background/80 px-4 py-3 text-sm text-white placeholder:text-zinc-500 transition focus:outline-none focus:ring-1 disabled:cursor-not-allowed disabled:opacity-60 ${
-                errors.description
+              className={`w-full resize-none rounded-xl border bg-background/80 px-4 py-3 text-sm text-white placeholder:text-zinc-500 transition focus:outline-none focus:ring-1 disabled:cursor-not-allowed disabled:opacity-60 ${errors.description
                   ? "border-red-500/70 focus:border-red-400 focus:ring-red-400"
                   : "border-border focus:border-accent focus:ring-accent"
-              }`}
+                }`}
             />
             {errors.description && (
               <p role="alert" className="text-xs font-medium text-red-400">
                 {errors.description.message}
-              </p>
-            )}
-          </div>
-
-          {/* 4. Product Link (optional URL with link icon + "Open link" preview button) */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor="wish-link"
-                className="block text-sm font-medium text-zinc-200"
-              >
-                Product link{" "}
-                <span className="font-normal text-zinc-500">(optional)</span>
-              </label>
-
-              {hasLinkText &&
-                (safePreviewUrl ? (
-                  <a
-                    href={safePreviewUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-xs font-semibold text-accent transition hover:bg-accent/20"
-                  >
-                    <span>Open link</span>
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
-                ) : (
-                  <span
-                    title="Start your link with http:// or https:// to preview"
-                    className="inline-flex cursor-not-allowed items-center gap-1 rounded-lg border border-border bg-background/60 px-2.5 py-1 text-xs font-medium text-zinc-500"
-                  >
-                    <span>Open link</span>
-                    <ExternalLink className="h-3 w-3" />
-                  </span>
-                ))}
-            </div>
-
-            <div className="relative">
-              <Link2 className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
-              <input
-                id="wish-link"
-                type="url"
-                inputMode="url"
-                disabled={isSubmitting}
-                placeholder="https://www.amazon.in/..."
-                aria-invalid={Boolean(errors.link)}
-                {...register("link")}
-                className={`w-full rounded-xl border bg-background/80 py-3 pl-10 pr-4 text-sm text-white placeholder:text-zinc-500 transition focus:outline-none focus:ring-1 disabled:cursor-not-allowed disabled:opacity-60 ${
-                  errors.link
-                    ? "border-red-500/70 focus:border-red-400 focus:ring-red-400"
-                    : "border-border focus:border-accent focus:ring-accent"
-                }`}
-              />
-            </div>
-            {errors.link && (
-              <p role="alert" className="text-xs font-medium text-red-400">
-                {errors.link.message}
               </p>
             )}
           </div>
@@ -341,11 +553,10 @@ export default function WishForm({
                   placeholder="0"
                   aria-invalid={Boolean(errors.price)}
                   {...register("price")}
-                  className={`w-full rounded-xl border bg-background/80 py-3 pl-10 pr-4 text-sm text-white placeholder:text-zinc-500 transition focus:outline-none focus:ring-1 disabled:cursor-not-allowed disabled:opacity-60 ${
-                    errors.price
+                  className={`w-full rounded-xl border bg-background/80 py-3 pl-10 pr-4 text-sm text-white placeholder:text-zinc-500 transition focus:outline-none focus:ring-1 disabled:cursor-not-allowed disabled:opacity-60 ${errors.price
                       ? "border-red-500/70 focus:border-red-400 focus:ring-red-400"
                       : "border-border focus:border-accent focus:ring-accent"
-                  }`}
+                    }`}
                 />
               </div>
               {errors.price && (
@@ -423,70 +634,109 @@ export default function WishForm({
             </div>
           </div>
 
-          {/* 7. Photo Placeholder (will connect to Supabase Storage in Phase 6) */}
-          <div className="space-y-1.5">
-            <span className="block text-sm font-medium text-zinc-200">
-              Photo{" "}
-              <span className="font-normal text-zinc-500">(coming soon)</span>
-            </span>
+            {/* 7. Photo Preview + Editable Image URL */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="wish-image-url"
+                  className="block text-sm font-medium text-zinc-200"
+                >
+                  Photo{" "}
+                  <span className="font-normal text-zinc-500">(optional)</span>
+                </label>
 
-            <div className="flex items-center gap-4 rounded-2xl border border-dashed border-border bg-background/50 p-4">
-              {showExistingPhoto ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={initialWish!.image_url!}
-                  alt={initialWish!.name}
-                  referrerPolicy="no-referrer"
-                  onError={() => setPreviewFailed(true)}
-                  className="h-16 w-16 shrink-0 rounded-xl object-cover ring-1 ring-border"
-                />
-              ) : (
-                <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-zinc-800/80 text-zinc-400">
-                  <ImagePlus className="h-6 w-6" />
-                </div>
+                    {
+                      imageUrlValue.trim() && (
+                        <button
+                          type="button"
+                          disabled={isSubmitting}
+                          onClick={() => {
+                            setValue("image_url", "", {
+                              shouldDirty: true,
+                              shouldValidate: true,
+                            });
+                            setPreviewFailed(false);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-zinc-400 transition hover:bg-zinc-800 hover:text-red-300"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          <span>Remove photo</span>
+                        </button>
+                      )
+                    }
+            </div>
+
+                <div className="flex flex-col gap-3 rounded-2xl border border-border bg-background/50 p-4 sm:flex-row sm:items-center">
+                  {showPhotoPreview ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={safeImagePreviewUrl!}
+                      alt={nameValue.trim() || "Wish photo preview"}
+                      referrerPolicy="no-referrer"
+                      onError={() => setPreviewFailed(true)}
+                      className="h-20 w-20 shrink-0 rounded-xl bg-zinc-900 object-cover ring-1 ring-border"
+                    />
+                  ) : (
+                      <div className="flex h-20 w-20 shrink-0 items-center justify-center rounded-xl bg-zinc-800/80 text-zinc-400">
+                        <ImagePlus className="h-6 w-6" />
+                      </div>
               )}
 
-              <div className="min-w-0">
-                <p className="text-sm font-medium text-zinc-200">
-                  {showExistingPhoto
-                    ? "Current photo will be kept"
-                    : "Photo upload is coming in the next phase"}
-                </p>
-                <p className="mt-0.5 text-xs text-zinc-400">
-                  {showExistingPhoto
-                    ? "You'll be able to replace or upload new photos via Supabase Storage in Phase 6."
-                    : "Soon you'll be able to upload a photo directly from your phone or computer."}
-                </p>
-              </div>
-            </div>
-          </div>
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <input
+                              id="wish-image-url"
+                              type="url"
+                              inputMode="url"
+                              disabled={isSubmitting}
+                              placeholder="Image URL (auto-filled from link, or paste one)"
+                              aria-invalid={Boolean(errors.image_url)}
+                              {...register("image_url")}
+                              className={`w-full rounded-xl border bg-background/80 px-3.5 py-2.5 text-sm text-white placeholder:text-zinc-500 transition focus:outline-none focus:ring-1 disabled:cursor-not-allowed disabled:opacity-60 ${errors.image_url
+                                  ? "border-red-500/70 focus:border-red-400 focus:ring-red-400"
+                                  : "border-border focus:border-accent focus:ring-accent"
+                                }`}
+                            />
+                            <p className="text-xs text-zinc-400">
+                              {previewFailed && imageUrlValue.trim()
+                                ? "Couldn't load a preview for this image URL. You can change or remove it."
+                                : "Auto-filled when you paste a product link. Direct photo uploads coming next."}
+                            </p>
+                          </div>
+                      </div>
+
+                      {errors.image_url && (
+                        <p role="alert" className="text-xs font-medium text-red-400">
+                          {errors.image_url.message}
+                        </p>
+                      )}
+                    </div>
 
           {/* Action Buttons */}
-          <div className="flex flex-col-reverse gap-3 border-t border-border pt-5 sm:flex-row sm:items-center sm:justify-end">
-            <Link
-              href="/list"
-              className="inline-flex items-center justify-center rounded-xl border border-border bg-background/70 px-5 py-3 text-sm font-semibold text-zinc-300 transition hover:bg-card-hover hover:text-white"
-            >
-              Cancel
-            </Link>
+                  <div className="flex flex-col-reverse gap-3 border-t border-border pt-5 sm:flex-row sm:items-center sm:justify-end">
+                    <Link
+                      href="/list"
+                      className="inline-flex items-center justify-center rounded-xl border border-border bg-background/70 px-5 py-3 text-sm font-semibold text-zinc-300 transition hover:bg-card-hover hover:text-white"
+                    >
+                      Cancel
+                    </Link>
 
-            <button
-              type="submit"
-              disabled={isSubmitting}
-              className="inline-flex items-center justify-center gap-2 rounded-xl bg-accent px-6 py-3 text-sm font-semibold text-accent-foreground shadow-sm transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {isSubmitting ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>{isEdit ? "Saving changes..." : "Adding wish..."}</span>
-                </>
-              ) : (
-                <span>{isEdit ? "Save changes" : "Save wish"}</span>
-              )}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  );
+                    <button
+                      type="submit"
+                      disabled={isSubmitting}
+                      className="inline-flex items-center justify-center gap-2 rounded-xl bg-accent px-6 py-3 text-sm font-semibold text-accent-foreground shadow-sm transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {isSubmitting ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          <span>{isEdit ? "Saving changes..." : "Adding wish..."}</span>
+                        </>
+                      ) : (
+                        <span>{isEdit ? "Save changes" : "Save wish"}</span>
+                      )}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+            );
 }

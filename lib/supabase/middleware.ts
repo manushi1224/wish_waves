@@ -63,8 +63,15 @@ export async function updateSession(request: NextRequest) {
     return redirectResponse;
   };
 
-  // 1. Not logged in -> send to /login (unless already on /login or a public route)
+  // 1. Not logged in -> return 401 JSON for API routes, or redirect pages to /login
   if (!user && !isLoginPage && !isPublicRoute) {
+    if (pathname.startsWith("/api/")) {
+      return NextResponse.json(
+        { ok: false, error: "Please log in to continue." },
+        { status: 401 }
+      );
+    }
+
     const loginUrl = request.nextUrl.clone();
     loginUrl.pathname = "/login";
     if (pathname !== "/" && pathname !== "/list") {
